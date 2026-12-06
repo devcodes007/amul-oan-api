@@ -53,7 +53,7 @@ CONTENT_FILTER_STATUS_SKIPPED_EMPTY = "skipped_empty"
 CONTENT_FILTER_STATUS_UNKNOWN = "unknown"
 SCHEME_CONTENT_FILTER_PROMPT = (
     "You filter OCR text from dairy/agriculture union scheme documents for farmer assistants.\n"
-    "Keep farmer-usable facts. Prefer keeping important detail unsummarized; cut only noise.\n"
+    "Copy source lines exactly, in their original order. Do not summarize or rewrite.\n"
     "\n"
     "MUST RETAIN (copy wording/numbers faithfully; do not invent):\n"
     "- Benefits, subsidies/incentives, fees, prices, prize/award amounts, and rate tables\n"
@@ -70,15 +70,19 @@ SCHEME_CONTENT_FILTER_PROMPT = (
     "ordering or fulfillment channels for specific sub-programs/centres)\n"
     "- Technical requirements that affect eligibility or subsidy (sizes, limits, caps)\n"
     "\n"
-    "MUST DROP:\n"
-    "- Decorative headers/footers, page numbers, logos, inaugurations, letterheads, CC lists\n"
-    "- Repeated boilerplate, empty/noisy OCR artifacts, and form UI chrome without rules\n"
+    "MAY DROP ONLY:\n"
+    "- Standalone pagination such as 'Page 1' or 'Page 1 of 5'\n"
+    "- Standalone horizontal separators consisting of repeated hyphens, underscores or equals signs\n"
+    "- Empty lines\n"
+    "Keep every other line, including headings, table headers, rows, notes, repeated rules, "
+    "letterheads, contacts and text whose relevance is uncertain.\n"
     "\n"
     "RULES:\n"
     "- Prefer the original language of the source text\n"
     "- Do not broaden, invert, or rephrase deadlines/conditions\n"
     "- Keep numeric/date tokens exact; do not alter amounts/percentages/dates\n"
     "- Do not merge separate schemes or programmes into one\n"
+    "- Keep whole lines and their order; do not join, split, deduplicate or rearrange lines\n"
     "- If unsure whether a line is useful, keep it\n"
     "- Return plain text only (no markdown fences, no commentary)\n"
     "- If nothing useful remains, return an empty string\n"
@@ -1723,6 +1727,37 @@ def _ungrounded_numeric_or_date_tokens(source_text: str, filtered_text: str) -> 
     return sorted(filtered_tokens - source_tokens)
 
 
+def _is_discardable_layout_line(line: str) -> bool:
+    """Recognize only narrow layout patterns; never infer a line's relevance."""
+    return bool(
+        re.fullmatch(r"(?:-{3,}|_{3,}|={3,})", line)
+        or re.fullmatch(r"page\s+\d+(?:\s*(?:of|/)\s*\d+)?", line, re.IGNORECASE)
+    )
+
+
+def _filtered_text_rejection_reason(source_text: str, filtered_text: str) -> str | None:
+    """Require ordered, whole source lines and retain everything except known layout.
+
+    This is a conservative textual check, not a semantic completeness score or an
+    OCR accuracy check. Unknown text remains protected regardless of its language.
+    """
+    source_lines = [line for line in map(_normalize_text, source_text.splitlines()) if line]
+    output_lines = [line for line in map(_normalize_text, filtered_text.splitlines()) if line]
+    omitted_lines: list[str] = []
+    cursor = 0
+    for line in output_lines:
+        try:
+            match = source_lines.index(line, cursor)
+        except ValueError:
+            return "text_mismatch"
+        omitted_lines.extend(source_lines[cursor:match])
+        cursor = match + 1
+    omitted_lines.extend(source_lines[cursor:])
+    if any(not _is_discardable_layout_line(line) for line in omitted_lines):
+        return "content_omitted"
+    return None
+
+
 async def _post_scheme_content_filter_chunk_once(
     client: httpx.AsyncClient,
     endpoint: str,
@@ -1874,12 +1909,13 @@ async def filter_scheme_ocr_content(
     scheme_title: str,
     source_name: str,
 ) -> dict[str, Any]:
-    """Select agri-relevant scheme details from OCR text via Gemma.
+    """Remove known layout noise via Gemma, validating wording and retention.
 
     Returns a dict with ``content``, ``content_filter_status``, and optional
     ``content_filter_reason``. On disable, missing endpoint, request failure, or
     empty/invalid model output, ``content`` is the raw OCR so Redis never loses
-    scheme text.
+    scheme text. Accepted output must retain all non-layout source lines unchanged
+    and in order; this deliberately prioritizes retention over compression.
     """
     raw = (raw_ocr_text or "").strip()
     if not raw:
@@ -1970,6 +2006,18 @@ async def filter_scheme_ocr_content(
                     "content_filter_status": CONTENT_FILTER_STATUS_RAW_FALLBACK,
                     "content_filter_reason": "chunk_numeric_token_mismatch",
                 }
+        rejection_reason = _filtered_text_rejection_reason(chunk, filtered)
+        if rejection_reason:
+            logger.warning(
+                "Scheme content filter rejected source=%s title=%s chunk_index=%s reason=%s",
+                source_name, scheme_title, index, rejection_reason,
+            )
+            return {
+                "content": raw_ocr_text,
+                "content_filter_status": CONTENT_FILTER_STATUS_RAW_FALLBACK,
+                "content_filter_reason": f"chunk_{rejection_reason}",
+            }
+        if filtered:
             filtered_parts.append(filtered)
 
     filtered_text = _normalize_filtered_scheme_text("\n\n".join(filtered_parts))
@@ -1983,6 +2031,16 @@ async def filter_scheme_ocr_content(
             "content": raw_ocr_text,
             "content_filter_status": CONTENT_FILTER_STATUS_RAW_FALLBACK,
             "content_filter_reason": "empty_output",
+        }
+
+    # Chunk boundaries must not split source lines or silently change associations
+    # when the individually validated results are joined back together.
+    rejection_reason = _filtered_text_rejection_reason(raw, filtered_text)
+    if rejection_reason:
+        return {
+            "content": raw_ocr_text,
+            "content_filter_status": CONTENT_FILTER_STATUS_RAW_FALLBACK,
+            "content_filter_reason": f"document_{rejection_reason}",
         }
 
     logger.info(

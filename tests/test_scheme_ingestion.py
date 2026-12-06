@@ -682,7 +682,7 @@ def test_filter_scheme_ocr_content_keeps_model_output(monkeypatch):
             captured["headers"] = headers
             return _FakeResponse()
 
-    raw = "Letterhead\n\nEligibility: registered milk producers.\nBenefit: 50% subsidy.\n\nPage 1"
+    raw = "-----\n\nEligibility: registered milk producers.\nBenefit: 50% subsidy.\n\nPage 1"
     result = asyncio.run(
         si.filter_scheme_ocr_content(
             _FakeClient(),
@@ -805,7 +805,7 @@ def test_filter_scheme_ocr_content_accepts_grounded_numeric_tokens(monkeypatch):
         async def post(self, *args, **kwargs):
             return _FakeResponse()
 
-    raw = "Header\nBenefit: 50% subsidy until 31/12/2027.\nFooter"
+    raw = "-----\nBenefit: 50% subsidy until 31/12/2027.\n_____"
     result = asyncio.run(
         si.filter_scheme_ocr_content(
             _FakeClient(),
@@ -817,6 +817,103 @@ def test_filter_scheme_ocr_content_accepts_grounded_numeric_tokens(monkeypatch):
     assert result["content"] == "Benefit: 50% subsidy until 31/12/2027."
     assert result["content_filter_status"] == si.CONTENT_FILTER_STATUS_FILTERED
     assert result["content_filter_reason"] is None
+
+
+@pytest.mark.parametrize("raw,output,reason", [
+    ("Only registered suppliers qualify.", "I cannot process this document.", "chunk_text_mismatch"),
+    ("Already purchased equipment is not eligible.", "Already purchased equipment is eligible.", "chunk_text_mismatch"),
+    ("Farmer pays Rs 5000. Union pays Rs 10000.", "Farmer pays Rs 10000. Union pays Rs 5000.", "chunk_text_mismatch"),
+    ("Benefit: 50%. Prior approval is required.", "Benefit: 50%.", "chunk_text_mismatch"),
+    ("Benefit: 50%.\nPrior approval is required.", "Benefit: 50%.", "chunk_content_omitted"),
+    ("Benefit: 50%.\nClaim within 30 days.", "Benefit: 50%.", "chunk_content_omitted"),
+    ("Attach passbook OR cancelled cheque.\nApply through society.", "Apply through society.", "chunk_content_omitted"),
+    ("Farmer | Union\n5000 | 10000", "5000 | 10000", "chunk_content_omitted"),
+    ("Farmer | Union\n5000 | 10000", "Farmer | Union\n10000 | 5000", "chunk_text_mismatch"),
+    ("Cow\n50%\nBuffalo\n40%", "Buffalo\n40%\nCow\n50%", "chunk_text_mismatch"),
+    ("Scheme A\nApply before purchase.\nScheme B\nApply before purchase.",
+     "Scheme A\nApply before purchase.\nScheme B", "chunk_content_omitted"),
+    ("સહાય ૫૦%.\nપૂર્વ મંજૂરી જરૂરી છે.", "સહાય ૫૦%.", "chunk_content_omitted"),
+    ("Heading\n50%", "50%", "chunk_content_omitted"),
+    ("Only registered suppliers qualify.", "", "chunk_content_omitted"),
+])
+def test_filter_rejects_rewrites_and_unapproved_omissions(monkeypatch, raw, output, reason):
+    monkeypatch.setattr(si.settings, "scheme_content_filter_enabled", True)
+    monkeypatch.setattr(si.settings, "scheme_content_filter_endpoint_url", "http://filter.test")
+    monkeypatch.setattr(si.settings, "scheme_content_filter_max_chunk_chars", 12000)
+
+    class Client:
+        async def post(self, *_args, **_kwargs):
+            return httpx.Response(200, request=httpx.Request("POST", "http://filter.test"), json={
+                "choices": [{"finish_reason": "stop", "message": {"content": output}}],
+            })
+
+    result = asyncio.run(si.filter_scheme_ocr_content(
+        Client(), raw, scheme_title="Example", source_name="test",
+    ))
+    assert result["content"] == raw
+    assert result["content_filter_status"] == si.CONTENT_FILTER_STATUS_RAW_FALLBACK
+    assert result["content_filter_reason"] == reason
+
+
+@pytest.mark.parametrize("raw,output", [
+    ("Page 1 of 5\n-----\nEligibility: registered producers.\nBenefit: 50%.",
+     "Eligibility: registered producers.\nBenefit: 50%."),
+    ("Page ૧ / ૫\nસહાય ૫૦%.\nપૂર્વ મંજૂરી જરૂરી છે.\n_____",
+     "સહાય ૫૦%.\nપૂર્વ મંજૂરી જરૂરી છે."),
+    ("Farmer | Union\n5000 | 10000\n===", "Farmer | Union\n5000 | 10000"),
+    ("Eligibility:  registered producers.\n\nBenefit: 50%.",
+     "Eligibility: registered producers.\nBenefit: 50%."),
+])
+def test_filter_accepts_only_layout_removal_and_whitespace_changes(monkeypatch, raw, output):
+    monkeypatch.setattr(si.settings, "scheme_content_filter_enabled", True)
+    monkeypatch.setattr(si.settings, "scheme_content_filter_endpoint_url", "http://filter.test")
+
+    class Client:
+        async def post(self, *_args, **_kwargs):
+            return httpx.Response(200, request=httpx.Request("POST", "http://filter.test"), json={
+                "choices": [{"finish_reason": "stop", "message": {"content": output}}],
+            })
+
+    result = asyncio.run(si.filter_scheme_ocr_content(
+        Client(), raw, scheme_title="Example", source_name="test",
+    ))
+    assert result["content"] == output
+    assert result["content_filter_status"] == si.CONTENT_FILTER_STATUS_FILTERED
+
+
+def test_filter_empty_middle_chunk_keeps_whole_document(monkeypatch):
+    monkeypatch.setattr(si.settings, "scheme_content_filter_enabled", True)
+    monkeypatch.setattr(si.settings, "scheme_content_filter_endpoint_url", "http://filter.test")
+    monkeypatch.setattr(si.settings, "scheme_content_filter_max_chunk_chars", 40)
+    raw = "Benefit: 50%.\n\nPrior approval is required.\n\nApply through society."
+    outputs = iter(["Benefit: 50%.", "", "Apply through society."])
+
+    async def post(*_args, **_kwargs):
+        return next(outputs)
+
+    monkeypatch.setattr(si, "_post_scheme_content_filter_chunk", post)
+    result = asyncio.run(si.filter_scheme_ocr_content(
+        SimpleNamespace(), raw, scheme_title="Example", source_name="test",
+    ))
+    assert result["content"] == raw
+    assert result["content_filter_reason"] == "chunk_content_omitted"
+
+
+def test_filter_does_not_join_split_source_lines_as_valid_output(monkeypatch):
+    monkeypatch.setattr(si.settings, "scheme_content_filter_enabled", True)
+    monkeypatch.setattr(si.settings, "scheme_content_filter_endpoint_url", "http://filter.test")
+    monkeypatch.setattr(si.settings, "scheme_content_filter_max_chunk_chars", 20)
+    raw = "BenefitAmount:50000|Deadline:31/12/2027|Eligibility:registeredproducersonly"
+
+    async def post(*_args, ocr_text, **_kwargs):
+        return ocr_text
+
+    monkeypatch.setattr(si, "_post_scheme_content_filter_chunk", post)
+    result = asyncio.run(si.filter_scheme_ocr_content(
+        SimpleNamespace(), raw, scheme_title="Example", source_name="test",
+    ))
+    assert result["content"] == raw
+    assert result["content_filter_reason"] == "document_text_mismatch"
 
 
 def test_build_pdf_record_applies_content_filter_after_ocr(monkeypatch):

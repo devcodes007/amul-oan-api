@@ -547,8 +547,8 @@ class Settings(BaseSettings):
     scheme_ocr_page_batch_size: int = Field(default=4, validation_alias="SCHEME_OCR_PAGE_BATCH_SIZE")
     scheme_ocr_max_failed_page_ratio: float = Field(default=0.15, validation_alias="SCHEME_OCR_MAX_FAILED_PAGE_RATIO")
     scheme_banas_min_record_coverage_ratio: float = Field(default=0.85, validation_alias="SCHEME_BANAS_MIN_RECORD_COVERAGE_RATIO")
-    # Post-OCR relevance filter (Gemma): keep agri/benefits/eligibility text in Redis
-    # content. Default enabled; set SCHEME_CONTENT_FILTER_ENABLED=false to store raw OCR.
+    # Post-OCR filter (Gemma): validate source wording and non-layout retention
+    # before writing Redis content. Set false to store raw OCR instead.
     # When disabled or endpoint unset, raw OCR text is stored unchanged.
     scheme_content_filter_enabled: bool = Field(default=True, validation_alias="SCHEME_CONTENT_FILTER_ENABLED")
     scheme_content_filter_endpoint_url: Optional[str] = Field(
