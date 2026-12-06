@@ -458,6 +458,7 @@ def test_build_banas_record_returns_expected_schema(monkeypatch):
         "ocr_unrendered_pages",
         "ocr_failed_pages",
         "content_filter_status",
+        "content_filter_version",
         "content_filter_reason",
         "source_name",
         "last_refreshed_at",
@@ -1069,8 +1070,11 @@ def test_build_pdf_record_skips_ocr_when_url_and_hash_match(monkeypatch):
                     "ocr_original_pages": 2,
                     "ocr_unrendered_pages": 0,
                     "ocr_failed_pages": 0,
-                    "content_filter_status": si.CONTENT_FILTER_STATUS_RAW_FALLBACK,
-                    "content_filter_reason": "chunk_failure",
+                    "content_filter_status": si.CONTENT_FILTER_STATUS_FILTERED,
+                    "content_filter_reason": None,
+                    "content_filter_version": si._scheme_content_filter_version(
+                        scheme_title="Test Scheme", source_name=si.BANAS_SOURCE.source_name,
+                    ),
                 }
             },
         )
@@ -1082,8 +1086,8 @@ def test_build_pdf_record_skips_ocr_when_url_and_hash_match(monkeypatch):
     assert record["ocr_complete"] is True
     assert record["ocr_total_pages"] == 2
     assert record["ocr_failed_pages"] == 0
-    assert record["content_filter_status"] == si.CONTENT_FILTER_STATUS_RAW_FALLBACK
-    assert record["content_filter_reason"] == "chunk_failure"
+    assert record["content_filter_status"] == si.CONTENT_FILTER_STATUS_FILTERED
+    assert record["content_filter_reason"] is None
     assert ocr_calls == []
 
 
@@ -1123,7 +1127,7 @@ def test_matching_hash_reprocesses_unproven_or_capped_coverage(monkeypatch, cove
     assert record["ocr_unrendered_pages"] == 0
 
 
-def test_build_pdf_record_without_filter_provenance_marks_status_unknown(monkeypatch):
+def test_build_pdf_record_without_filter_provenance_reextracts(monkeypatch):
     pdf_bytes = b"unchanged-pdf"
     content_hash = si._hash_pdf_bytes(pdf_bytes)
     scheme_url = "https://example.com/scheme.pdf"
@@ -1131,11 +1135,16 @@ def test_build_pdf_record_without_filter_provenance_marks_status_unknown(monkeyp
     async def fake_fetch_bytes(_client, _url):
         return pdf_bytes
 
-    async def boom_extract(*_args, **_kwargs):
-        raise AssertionError("OCR must not run")
+    ocr_calls = []
+
+    async def fresh_extract(_client, _pdf, *, ocr_stats=None):
+        ocr_calls.append(_pdf)
+        _mark_complete_ocr(ocr_stats)
+        return "fresh raw text"
 
     monkeypatch.setattr(si, "fetch_bytes", fake_fetch_bytes)
-    monkeypatch.setattr(si, "extract_text_from_pdf_bytes", boom_extract)
+    monkeypatch.setattr(si, "extract_text_from_pdf_bytes", fresh_extract)
+    _passthrough_content_filter(monkeypatch)
 
     record = asyncio.run(
         si._build_pdf_record(
@@ -1160,9 +1169,189 @@ def test_build_pdf_record_without_filter_provenance_marks_status_unknown(monkeyp
     )
 
     assert record is not None
-    assert record["content"] == "legacy cached text"
-    assert record["content_filter_status"] == si.CONTENT_FILTER_STATUS_UNKNOWN
+    assert record["content"] == "fresh raw text"
+    assert ocr_calls == [pdf_bytes]
+    assert record["content_filter_status"] == si.CONTENT_FILTER_STATUS_FILTERED
     assert record["content_filter_reason"] is None
+
+
+@pytest.mark.parametrize("status,change,expected_ocr,expected_posts", [
+    (si.CONTENT_FILTER_STATUS_FILTERED, None, 0, 0),
+    (si.CONTENT_FILTER_STATUS_RAW_FALLBACK, None, 0, 1),
+    (si.CONTENT_FILTER_STATUS_FILTERED, "missing_version", 1, 1),
+    (si.CONTENT_FILTER_STATUS_FILTERED, "model", 1, 1),
+    (si.CONTENT_FILTER_STATUS_FILTERED, "prompt", 1, 1),
+    (si.CONTENT_FILTER_STATUS_FILTERED, "validation", 1, 1),
+    (si.CONTENT_FILTER_STATUS_FILTERED, "chunk_size", 1, 1),
+    (si.CONTENT_FILTER_STATUS_FILTERED, "output_tokens", 1, 1),
+    (si.CONTENT_FILTER_STATUS_FILTERED, "endpoint", 1, 1),
+    (si.CONTENT_FILTER_STATUS_FILTERED, "title", 1, 1),
+    (si.CONTENT_FILTER_STATUS_FILTERED, "api_key", 0, 0),
+    (si.CONTENT_FILTER_STATUS_FILTERED, "disable", 1, 0),
+    (si.CONTENT_FILTER_STATUS_RAW_FALLBACK, "model", 0, 1),
+    (si.CONTENT_FILTER_STATUS_RAW_FALLBACK, "missing_version", 0, 1),
+    (si.CONTENT_FILTER_STATUS_RAW_FALLBACK, "pdf_changed", 1, 1),
+    (si.CONTENT_FILTER_STATUS_RAW_FALLBACK, "partial_ocr", 1, 1),
+    (si.CONTENT_FILTER_STATUS_SKIPPED_DISABLED, "enable", 0, 1),
+    (si.CONTENT_FILTER_STATUS_SKIPPED_DISABLED, None, 0, 0),
+    (si.CONTENT_FILTER_STATUS_SKIPPED_NO_ENDPOINT, "configure_endpoint", 0, 1),
+    (si.CONTENT_FILTER_STATUS_SKIPPED_NO_ENDPOINT, None, 0, 0),
+])
+def test_filter_cache_refresh_policy(monkeypatch, status, change, expected_ocr, expected_posts):
+    monkeypatch.setattr(si.settings, "scheme_content_filter_enabled",
+                        status != si.CONTENT_FILTER_STATUS_SKIPPED_DISABLED)
+    monkeypatch.setattr(si.settings, "scheme_content_filter_endpoint_url",
+                        None if status == si.CONTENT_FILTER_STATUS_SKIPPED_NO_ENDPOINT else "http://filter.test")
+    monkeypatch.setattr(si.settings, "oss_inference_endpoint_url", None)
+    monkeypatch.setattr(si.settings, "oss_inference_api_key", None)
+    monkeypatch.setattr(si.settings, "scheme_content_filter_max_chunk_chars", 12000)
+    pdf_bytes = b"unchanged source"
+    url = "https://test/source.pdf"
+    raw = "Benefit: 50%.\nPrior approval is required."
+    prior = {
+        "content": "Benefit: 50%." if status == si.CONTENT_FILTER_STATUS_FILTERED else raw,
+        "content_type": "pdf",
+        "content_hash": si._hash_pdf_bytes(pdf_bytes),
+        "ocr_complete": True, "ocr_total_pages": 2, "ocr_original_pages": 2,
+        "ocr_failed_pages": 0, "ocr_unrendered_pages": 0,
+        "content_filter_status": status,
+        "content_filter_reason": None,
+        "content_filter_version": si._scheme_content_filter_version(
+            scheme_title="Test", source_name=si.BANAS_SOURCE.source_name,
+        ),
+    }
+    title = "Test"
+    if change == "missing_version":
+        prior.pop("content_filter_version")
+    elif change == "model":
+        monkeypatch.setattr(si.settings, "scheme_content_filter_model", "updated-model")
+    elif change == "prompt":
+        monkeypatch.setattr(si, "SCHEME_CONTENT_FILTER_PROMPT", si.SCHEME_CONTENT_FILTER_PROMPT + "\nKeep source lines.")
+    elif change == "validation":
+        monkeypatch.setattr(si, "SCHEME_CONTENT_FILTER_VALIDATION_VERSION", 2)
+    elif change == "chunk_size":
+        monkeypatch.setattr(si.settings, "scheme_content_filter_max_chunk_chars", 6000)
+    elif change == "output_tokens":
+        monkeypatch.setattr(si.settings, "scheme_content_filter_max_output_tokens", 8192)
+    elif change in {"endpoint", "configure_endpoint"}:
+        monkeypatch.setattr(si.settings, "scheme_content_filter_endpoint_url", "http://new-filter.test")
+    elif change == "disable":
+        monkeypatch.setattr(si.settings, "scheme_content_filter_enabled", False)
+    elif change == "enable":
+        monkeypatch.setattr(si.settings, "scheme_content_filter_enabled", True)
+    elif change == "title":
+        title = "Updated title"
+    elif change == "api_key":
+        monkeypatch.setattr(si.settings, "oss_inference_api_key", "rotated-test-credential")
+    elif change == "pdf_changed":
+        prior["content_hash"] = si._hash_pdf_bytes(b"previous source")
+    elif change == "partial_ocr":
+        prior["ocr_complete"] = False
+        prior["ocr_failed_pages"] = 1
+
+    ocr_calls = []
+    posts = []
+
+    async def fetch(_client, _url):
+        return pdf_bytes
+
+    async def extract(_client, _pdf, *, ocr_stats=None):
+        ocr_calls.append(_pdf)
+        _mark_complete_ocr(ocr_stats, 2)
+        return raw
+
+    def respond(request):
+        posts.append(request)
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": raw}}],
+        })
+
+    monkeypatch.setattr(si, "fetch_bytes", fetch)
+    monkeypatch.setattr(si, "extract_text_from_pdf_bytes", extract)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            return await si._build_pdf_record(
+                client, si.BANAS_SOURCE, title, url, "new timestamp",
+                prior_records_by_url={url: prior},
+            )
+
+    result = asyncio.run(run())
+    assert result is not None
+    assert len(ocr_calls) == expected_ocr
+    assert len(posts) == expected_posts
+    assert result["ocr_complete"] is True
+    assert result["ocr_total_pages"] == result["ocr_original_pages"] == 2
+    assert result["last_refreshed_at"] == "new timestamp"
+    assert result["content_filter_version"] == si._scheme_content_filter_version(
+        scheme_title=title, source_name=si.BANAS_SOURCE.source_name,
+    )
+    if expected_ocr or expected_posts:
+        assert result["content"] == raw
+
+
+def test_fallback_cache_retries_then_stops_after_success(monkeypatch):
+    """Round-trip real cache serialization across failure, recovery and reuse."""
+    monkeypatch.setattr(si.settings, "scheme_content_filter_enabled", True)
+    monkeypatch.setattr(si.settings, "scheme_content_filter_endpoint_url", "http://filter.test")
+    monkeypatch.setattr(si, "SCHEME_OCR_PAGE_MAX_ATTEMPTS", 1)
+    raw = "Benefit: 50%.\nPrior approval is required."
+    pdf_bytes = b"source pdf"
+    url = "https://test/source.pdf"
+    ocr_calls, posts = [], []
+
+    async def fetch(_client, _url):
+        return pdf_bytes
+
+    async def extract(_client, _pdf, *, ocr_stats=None):
+        ocr_calls.append(_pdf)
+        _mark_complete_ocr(ocr_stats)
+        return raw
+
+    def respond(request):
+        posts.append(request)
+        if len(posts) == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": raw}}],
+        })
+
+    class Redis:
+        value = None
+
+        async def set(self, _key, value):
+            self.value = value
+
+        async def get(self, _key):
+            return self.value
+
+    monkeypatch.setattr(si, "fetch_bytes", fetch)
+    monkeypatch.setattr(si, "extract_text_from_pdf_bytes", extract)
+
+    async def run():
+        redis = Redis()
+        results = []
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            for _ in range(3):
+                prior = await si.get_cached_source_records("banas", redis_client=redis)
+                record = await si._build_pdf_record(
+                    client, si.BANAS_SOURCE, "Test", url, "now",
+                    prior_records_by_url={url: prior[0]} if prior else {},
+                )
+                assert record is not None
+                await si.cache_source_records("banas", [record], redis_client=redis)
+                results.append(record)
+        return results
+
+    results = asyncio.run(run())
+    assert [r["content_filter_status"] for r in results] == [
+        si.CONTENT_FILTER_STATUS_RAW_FALLBACK,
+        si.CONTENT_FILTER_STATUS_FILTERED,
+        si.CONTENT_FILTER_STATUS_FILTERED,
+    ]
+    assert ocr_calls == [pdf_bytes]
+    assert len(posts) == 2
+    assert all(r["content"] == raw for r in results)
 
 
 def test_build_pdf_record_retries_matching_hash_when_prior_ocr_was_partial(monkeypatch):

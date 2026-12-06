@@ -51,6 +51,9 @@ CONTENT_FILTER_STATUS_SKIPPED_DISABLED = "skipped_disabled"
 CONTENT_FILTER_STATUS_SKIPPED_NO_ENDPOINT = "skipped_no_endpoint"
 CONTENT_FILTER_STATUS_SKIPPED_EMPTY = "skipped_empty"
 CONTENT_FILTER_STATUS_UNKNOWN = "unknown"
+# Bump when validation semantics change without a prompt change. Prompt/model
+# and processing-setting changes are fingerprinted automatically below.
+SCHEME_CONTENT_FILTER_VALIDATION_VERSION = 1
 SCHEME_CONTENT_FILTER_PROMPT = (
     "You filter OCR text from dairy/agriculture union scheme documents for farmer assistants.\n"
     "Copy source lines exactly, in their original order. Do not summarize or rewrite.\n"
@@ -1689,6 +1692,33 @@ def _scheme_content_filter_payload(
     }
 
 
+def _scheme_content_filter_version(*, scheme_title: str, source_name: str) -> str:
+    """Fingerprint filter behavior without including document text or credentials."""
+    config = {
+        "validation_version": SCHEME_CONTENT_FILTER_VALIDATION_VERSION,
+        "enabled": _scheme_content_filter_enabled(),
+        "endpoint": _scheme_content_filter_endpoint(),
+        "max_chunk_chars": max(1, int(settings.scheme_content_filter_max_chunk_chars)),
+        "payload": _scheme_content_filter_payload(
+            scheme_title=scheme_title, source_name=source_name, ocr_text="",
+        ),
+    }
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _cached_pdf_ocr_is_complete(record: dict[str, Any]) -> bool:
+    """Old completeness flags alone do not establish original-page coverage."""
+    original_pages = record.get("ocr_original_pages")
+    return (
+        record.get("ocr_complete") is True
+        and type(original_pages) is int
+        and original_pages > 0
+        and record.get("ocr_total_pages") == original_pages
+        and record.get("ocr_failed_pages") == 0
+        and record.get("ocr_unrendered_pages") == 0
+    )
+
+
 def _message_text_from_chat_completion(payload: dict[str, Any]) -> str | None:
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
@@ -2070,87 +2100,79 @@ async def _build_pdf_record(
     try:
         pdf_bytes = await fetch_bytes(client, scheme_url)
         content_hash = _hash_pdf_bytes(pdf_bytes)
+        filter_version = _scheme_content_filter_version(
+            scheme_title=scheme_title, source_name=source.source_name,
+        )
         prior = (prior_records_by_url or {}).get(scheme_url)
-        if prior is not None:
-            prior_hash = prior.get("content_hash")
-            prior_content = prior.get("content")
-            # Older records counted only rendered pages. Their completeness flag
-            # cannot establish coverage of the original document.
-            original_count = prior.get("ocr_original_pages")
-            prior_ocr_complete = (
-                prior.get("ocr_complete") is True
-                and type(original_count) is int
-                and original_count > 0
-                and prior.get("ocr_total_pages") == original_count
-                and prior.get("ocr_failed_pages") == 0
-                and prior.get("ocr_unrendered_pages") == 0
-            )
-            if (
-                isinstance(prior_hash, str)
-                and prior_hash
-                and prior_hash == content_hash
-                and isinstance(prior_content, str)
-                and prior_content
-                and prior_ocr_complete
-            ):
-                logger.info(
-                    "Scheme PDF OCR skipped due to matching content hash source=%s title=%s url=%s content_hash=%s",
-                    source.source_name,
-                    scheme_title,
-                    scheme_url,
-                    content_hash,
-                )
-                return {
-                    "union_name": source.union_name,
-                    "source_url": source.source_url,
-                    "scheme_title": scheme_title,
-                    "scheme_url": scheme_url,
-                    "content": prior_content,
-                    "content_type": "pdf",
-                    "content_hash": content_hash,
-                    "ocr_complete": True,
-                    "ocr_total_pages": prior.get("ocr_total_pages"),
-                    "ocr_failed_pages": 0,
-                    "ocr_original_pages": original_count,
-                    "ocr_unrendered_pages": 0,
-                    "content_filter_status": (
-                        prior.get("content_filter_status")
-                        if isinstance(prior.get("content_filter_status"), str)
-                        and prior.get("content_filter_status")
-                        else CONTENT_FILTER_STATUS_UNKNOWN
-                    ),
-                    "content_filter_reason": (
-                        prior.get("content_filter_reason")
-                        if isinstance(prior.get("content_filter_reason"), str)
-                        else None
-                    ),
-                    "source_name": source.source_name,
-                    "last_refreshed_at": last_refreshed_at,
-                }
-            if not isinstance(prior_hash, str) or not prior_hash:
-                ocr_reason = "missing_prior_hash"
-            elif prior_hash != content_hash:
-                ocr_reason = "content_hash_changed"
-            elif not prior_ocr_complete:
-                ocr_reason = "prior_ocr_incomplete"
-            else:
-                ocr_reason = "missing_prior_content"
+        prior_content = prior.get("content") if prior else None
+        reusable_ocr = (
+            prior is not None
+            and prior.get("content_hash") == content_hash
+            and isinstance(prior_content, str)
+            and bool(prior_content)
+            and _cached_pdf_ocr_is_complete(prior)
+        )
+        prior_status = prior.get("content_filter_status") if prior else None
+        current_filter = (
+            reusable_ocr
+            and prior.get("content_filter_version") == filter_version
+            and prior_status in {
+                CONTENT_FILTER_STATUS_FILTERED,
+                CONTENT_FILTER_STATUS_SKIPPED_DISABLED,
+                CONTENT_FILTER_STATUS_SKIPPED_NO_ENDPOINT,
+            }
+        )
+        if current_filter:
             logger.info(
-                "Scheme PDF OCR required source=%s title=%s url=%s reason=%s",
-                source.source_name,
-                scheme_title,
-                scheme_url,
-                ocr_reason,
+                "Reusing current scheme cache source=%s title=%s url=%s",
+                source.source_name, scheme_title, scheme_url,
+            )
+            return {
+                "union_name": source.union_name,
+                "source_url": source.source_url,
+                "scheme_title": scheme_title,
+                "scheme_url": scheme_url,
+                "content": prior_content,
+                "content_type": "pdf",
+                "content_hash": content_hash,
+                "ocr_complete": True,
+                "ocr_total_pages": prior["ocr_total_pages"],
+                "ocr_failed_pages": 0,
+                "ocr_original_pages": prior["ocr_original_pages"],
+                "ocr_unrendered_pages": 0,
+                "content_filter_status": prior_status,
+                "content_filter_reason": prior.get("content_filter_reason"),
+                "content_filter_version": filter_version,
+                "source_name": source.source_name,
+                "last_refreshed_at": last_refreshed_at,
+            }
+
+        ocr_stats: dict[str, int] = {}
+        # These statuses explicitly mean `content` is raw OCR. A successful or
+        # unknown old filter cannot be reversed; re-extract it from the PDF.
+        raw_cached_ocr = reusable_ocr and prior_status in {
+            CONTENT_FILTER_STATUS_RAW_FALLBACK,
+            CONTENT_FILTER_STATUS_SKIPPED_DISABLED,
+            CONTENT_FILTER_STATUS_SKIPPED_NO_ENDPOINT,
+        }
+        if raw_cached_ocr:
+            logger.info(
+                "Re-filtering cached raw OCR source=%s title=%s prior_status=%s",
+                source.source_name, scheme_title, prior_status,
+            )
+            content = prior_content
+            ocr_stats.update(
+                total_pages=prior["ocr_total_pages"],
+                failed_pages=0,
+                original_pages=prior["ocr_original_pages"],
+                unrendered_pages=0,
             )
         else:
             logger.info(
-                "Scheme PDF OCR required source=%s title=%s url=%s reason=new_scheme_url",
-                source.source_name,
-                scheme_title,
-                scheme_url,
+                "Scheme OCR required source=%s title=%s url=%s",
+                source.source_name, scheme_title, scheme_url,
             )
-        ocr_stats: dict[str, int] = {}
-        content = await extract_text_from_pdf_bytes(client, pdf_bytes, ocr_stats=ocr_stats)
+            content = await extract_text_from_pdf_bytes(client, pdf_bytes, ocr_stats=ocr_stats)
         if not content:
             logger.warning(
                 "Skipping scheme PDF due to empty extracted content source=%s title=%s url=%s",
@@ -2160,7 +2182,7 @@ async def _build_pdf_record(
             )
             return None
 
-        # Post-OCR relevance selection: Gemma keeps agri-useful text; on failure, raw OCR.
+        # Validate Gemma's layout removal; on failure, retain the whole raw OCR.
         # Kept inside this guard so a filter exception skips only this PDF, not the whole source.
         filter_result = await filter_scheme_ocr_content(
             client,
@@ -2222,6 +2244,7 @@ async def _build_pdf_record(
             "ocr_failed_pages": ocr_failed_pages,
             "ocr_original_pages": ocr_original_pages,
             "ocr_unrendered_pages": ocr_unrendered_pages,
+            "content_filter_version": filter_version,
             "content_filter_status": content_filter_status,
             "content_filter_reason": content_filter_reason,
             "source_name": source.source_name,
