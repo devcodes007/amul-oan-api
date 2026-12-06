@@ -540,6 +540,8 @@ class Settings(BaseSettings):
     scheme_http_timeout_seconds: float = Field(default=30.0, validation_alias="SCHEME_HTTP_TIMEOUT_SECONDS")
     # Zero processes the full document; positive values are explicit safety caps.
     scheme_pdf_max_render_pages: int = Field(default=0, validation_alias="SCHEME_PDF_MAX_RENDER_PAGES")
+    # Must point to a persistent, access-controlled volume in deployed environments.
+    scheme_evidence_dir: Optional[str] = Field(default=None, validation_alias="SCHEME_EVIDENCE_DIR")
     scheme_ocr_prompt_type: str = os.getenv("SCHEME_OCR_PROMPT_TYPE", "ocr_layout")
     scheme_ocr_max_output_tokens: int = Field(default=12284, validation_alias="SCHEME_OCR_MAX_OUTPUT_TOKENS")
     scheme_ocr_concurrency: int = Field(default=4, validation_alias="SCHEME_OCR_CONCURRENCY")

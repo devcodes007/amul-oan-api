@@ -8,6 +8,11 @@ import pytest
 import app.services.scheme_ingestion as si
 
 
+@pytest.fixture(autouse=True)
+def _no_evidence_directory(monkeypatch):
+    monkeypatch.setattr(si.settings, "scheme_evidence_dir", None)
+
+
 def _stub_empty_prior_pdf_cache(monkeypatch):
     async def _empty(_source_key, redis_client=None):
         return {}
@@ -460,6 +465,8 @@ def test_build_banas_record_returns_expected_schema(monkeypatch):
         "content_filter_status",
         "content_filter_version",
         "content_filter_reason",
+        "evidence_status",
+        "evidence",
         "source_name",
         "last_refreshed_at",
     }

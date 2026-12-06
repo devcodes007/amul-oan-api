@@ -19,6 +19,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from app.config import settings
+from app.services.scheme_evidence import SchemeEvidenceArchive, SchemeEvidenceError
 from agents.tools.models.union import UnionName
 from helpers.utils import get_logger
 
@@ -35,6 +36,8 @@ SCHEME_OCR_MAX_FAILED_PAGE_RATIO = settings.scheme_ocr_max_failed_page_ratio
 SCHEME_BANAS_MIN_RECORD_COVERAGE_RATIO = settings.scheme_banas_min_record_coverage_ratio
 SCHEME_OCR_CONCURRENCY = settings.scheme_ocr_concurrency
 SCHEME_OCR_MODEL_NAME = "chandra"
+# Bump when extraction/parsing behavior changes independently of its OCR settings.
+SCHEME_OCR_EXTRACTION_VERSION = 1
 SCHEME_OCR_PAGE_MAX_ATTEMPTS = max(1, int(getattr(settings, "scheme_ocr_page_max_attempts", 3)))
 SCHEME_OCR_RETRY_BASE_DELAY_SECONDS = max(
     0.0,
@@ -1486,7 +1489,7 @@ async def extract_text_from_pdf_bytes(
     client: httpx.AsyncClient,
     pdf_bytes: bytes,
     *,
-    ocr_stats: dict[str, int] | None = None,
+    ocr_stats: dict[str, Any] | None = None,
 ) -> str:
     logger.info("Extracting text from scheme PDF via OCR byte_count=%s", len(pdf_bytes))
     ocr_endpoint = _normalize_ocr_endpoint(settings.scheme_ocr_endpoint_url or "")
@@ -1531,6 +1534,21 @@ async def extract_text_from_pdf_bytes(
             original_pages=original_pages,
             unrendered_pages=max(0, original_pages - total_pages),
         )
+        if settings.scheme_evidence_dir:
+            pages = []
+            for index, result in enumerate(parsed_pages):
+                result = result if isinstance(result, dict) else {}
+                text = _normalize_multiline_text(str(result.get("markdown") or ""))
+                pages.append({
+                    "page": index + 1,
+                    "status": "failed" if result.get("error") or not text else "succeeded",
+                    "text": text,
+                })
+            pages.extend(
+                {"page": index + 1, "status": "not_rendered", "text": ""}
+                for index in range(total_pages, original_pages)
+            )
+            ocr_stats.update(pages=pages, raw_ocr=combined_text)
     if total_pages < original_pages:
         logger.warning(
             "Scheme PDF extraction incomplete original_pages=%s rendered_pages=%s unrendered_pages=%s",
@@ -1692,9 +1710,9 @@ def _scheme_content_filter_payload(
     }
 
 
-def _scheme_content_filter_version(*, scheme_title: str, source_name: str) -> str:
-    """Fingerprint filter behavior without including document text or credentials."""
-    config = {
+def _scheme_content_filter_config(*, scheme_title: str, source_name: str) -> dict[str, Any]:
+    """Describe filter behavior without document text or credentials."""
+    return {
         "validation_version": SCHEME_CONTENT_FILTER_VALIDATION_VERSION,
         "enabled": _scheme_content_filter_enabled(),
         "endpoint": _scheme_content_filter_endpoint(),
@@ -1703,6 +1721,10 @@ def _scheme_content_filter_version(*, scheme_title: str, source_name: str) -> st
             scheme_title=scheme_title, source_name=source_name, ocr_text="",
         ),
     }
+
+
+def _scheme_content_filter_version(*, scheme_title: str, source_name: str) -> str:
+    config = _scheme_content_filter_config(scheme_title=scheme_title, source_name=source_name)
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -2087,6 +2109,120 @@ async def filter_scheme_ocr_content(
     }
 
 
+def _scheme_ocr_config() -> dict[str, Any]:
+    return {
+        "extraction_version": SCHEME_OCR_EXTRACTION_VERSION,
+        "prompt": _scheme_ocr_prompt_text(),
+        "model": SCHEME_OCR_MODEL_NAME,
+        "dpi": settings.scheme_pdf_render_dpi,
+        "output_tokens": SCHEME_OCR_MAX_OUTPUT_TOKENS,
+    }
+
+
+def _scheme_ocr_version() -> str:
+    config = json.dumps(_scheme_ocr_config(), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(config).hexdigest()
+
+
+def _scheme_evidence_archive() -> SchemeEvidenceArchive | None:
+    directory = (settings.scheme_evidence_dir or "").strip()
+    return SchemeEvidenceArchive(directory) if directory else None
+
+
+async def _snapshot_scheme_record(
+    archive: SchemeEvidenceArchive | None,
+    record: dict[str, Any],
+    source_ref: dict[str, str] | None,
+    extraction_ref: dict[str, str] | None,
+) -> dict[str, Any]:
+    if archive is None:
+        return {**record, "evidence_status": "not_configured", "evidence": None}
+    if source_ref is None or extraction_ref is None:
+        raise SchemeEvidenceError("Cannot snapshot a record without source and extraction evidence")
+    processing = {"html_parser_version": 1}
+    if record["content_type"] == "pdf":
+        processing = _scheme_content_filter_config(
+            scheme_title=record["scheme_title"], source_name=record["source_name"],
+        )
+    return await asyncio.to_thread(archive.snapshot, record, source_ref, extraction_ref, processing)
+
+
+async def _preserve_pdf_extraction(
+    archive: SchemeEvidenceArchive,
+    source_ref: dict[str, str],
+    raw: str,
+    stats: dict[str, Any],
+    observed_at: str,
+    *,
+    failed: bool = False,
+) -> dict[str, str]:
+    complete = (
+        stats.get("original_pages", 0) > 0
+        and stats.get("total_pages") == stats["original_pages"]
+        and stats.get("failed_pages") == 0
+        and stats.get("unrendered_pages") == 0
+    )
+    status = "complete" if complete else "partial"
+    extraction = {
+        "schema_version": 1,
+        "source": source_ref,
+        "ocr_version": _scheme_ocr_version(),
+        "extracted_at": observed_at,
+        "ocr_config": _scheme_ocr_config(),
+        "status": "failed" if failed else status,
+        "raw_ocr": raw,
+        "stats": {k: v for k, v in stats.items() if k != "raw_ocr"},
+        "page_detail_status": "recorded" if "pages" in stats else "unavailable",
+    }
+    return await asyncio.to_thread(archive.put_json, "extraction", extraction)
+
+
+async def _load_archived_extraction(
+    archive: SchemeEvidenceArchive,
+    prior: dict[str, Any],
+    source_ref: dict[str, str],
+) -> dict[str, Any] | None:
+    evidence = prior.get("evidence")
+    if (
+        not isinstance(evidence, dict)
+        or not isinstance(evidence.get("extraction"), dict)
+        or not isinstance(evidence.get("snapshot"), dict)
+        or evidence["extraction"].get("kind") != "extraction"
+    ):
+        return None
+    try:
+        recovered = await asyncio.to_thread(archive.recover, evidence["snapshot"])
+        checked_fields = (
+            "content", "content_hash", "content_filter_version", "content_filter_status",
+            "ocr_complete", "ocr_original_pages", "ocr_total_pages",
+            "ocr_failed_pages", "ocr_unrendered_pages",
+        )
+        record_matches = all(recovered.get(field) == prior.get(field) for field in checked_fields)
+        if recovered["evidence"] != evidence or not record_matches:
+            logger.warning("Cached scheme record does not match its archived snapshot; fresh OCR required")
+            return None
+        extraction = await asyncio.to_thread(archive.read_json, evidence["extraction"])
+        stats = extraction.get("stats", {})
+        if not isinstance(stats, dict):
+            return None
+        if (
+            extraction.get("schema_version") == 1
+            and extraction.get("source") == source_ref
+            and extraction.get("ocr_version") == _scheme_ocr_version()
+            and extraction.get("status") == "complete"
+            and isinstance(extraction.get("raw_ocr"), str)
+            and extraction["raw_ocr"]
+            and stats.get("original_pages") == prior["ocr_original_pages"]
+            and stats.get("total_pages") == prior["ocr_total_pages"]
+            and stats.get("failed_pages") == 0
+            and stats.get("unrendered_pages") == 0
+        ):
+            return extraction
+    except SchemeEvidenceError:
+        logger.warning("Archived scheme extraction unavailable or corrupt; fresh OCR required")
+    return None
+
+
 async def _build_pdf_record(
     client: httpx.AsyncClient,
     source: SchemeSource,
@@ -2100,6 +2236,9 @@ async def _build_pdf_record(
     try:
         pdf_bytes = await fetch_bytes(client, scheme_url)
         content_hash = _hash_pdf_bytes(pdf_bytes)
+        archive = _scheme_evidence_archive()
+        source_ref = await asyncio.to_thread(archive.put, "pdf", pdf_bytes) if archive else None
+        extraction_ref = None
         filter_version = _scheme_content_filter_version(
             scheme_title=scheme_title, source_name=source.source_name,
         )
@@ -2113,8 +2252,15 @@ async def _build_pdf_record(
             and _cached_pdf_ocr_is_complete(prior)
         )
         prior_status = prior.get("content_filter_status") if prior else None
+        archived_extraction = (
+            await _load_archived_extraction(archive, prior, source_ref)
+            if archive and reusable_ocr else None
+        )
+        if archived_extraction:
+            extraction_ref = prior["evidence"]["extraction"]
         current_filter = (
             reusable_ocr
+            and (archive is None or archived_extraction is not None)
             and prior.get("content_filter_version") == filter_version
             and prior_status in {
                 CONTENT_FILTER_STATUS_FILTERED,
@@ -2127,7 +2273,7 @@ async def _build_pdf_record(
                 "Reusing current scheme cache source=%s title=%s url=%s",
                 source.source_name, scheme_title, scheme_url,
             )
-            return {
+            record = {
                 "union_name": source.union_name,
                 "source_url": source.source_url,
                 "scheme_title": scheme_title,
@@ -2146,8 +2292,9 @@ async def _build_pdf_record(
                 "source_name": source.source_name,
                 "last_refreshed_at": last_refreshed_at,
             }
+            return await _snapshot_scheme_record(archive, record, source_ref, extraction_ref)
 
-        ocr_stats: dict[str, int] = {}
+        ocr_stats: dict[str, Any] = {}
         # These statuses explicitly mean `content` is raw OCR. A successful or
         # unknown old filter cannot be reversed; re-extract it from the PDF.
         raw_cached_ocr = reusable_ocr and prior_status in {
@@ -2155,7 +2302,10 @@ async def _build_pdf_record(
             CONTENT_FILTER_STATUS_SKIPPED_DISABLED,
             CONTENT_FILTER_STATUS_SKIPPED_NO_ENDPOINT,
         }
-        if raw_cached_ocr:
+        if archived_extraction:
+            content = archived_extraction["raw_ocr"]
+            ocr_stats = archived_extraction["stats"]
+        elif raw_cached_ocr and archive is None:
             logger.info(
                 "Re-filtering cached raw OCR source=%s title=%s prior_status=%s",
                 source.source_name, scheme_title, prior_status,
@@ -2172,7 +2322,19 @@ async def _build_pdf_record(
                 "Scheme OCR required source=%s title=%s url=%s",
                 source.source_name, scheme_title, scheme_url,
             )
-            content = await extract_text_from_pdf_bytes(client, pdf_bytes, ocr_stats=ocr_stats)
+            try:
+                content = await extract_text_from_pdf_bytes(client, pdf_bytes, ocr_stats=ocr_stats)
+            except SchemeParseError:
+                if archive and ocr_stats:
+                    await _preserve_pdf_extraction(
+                        archive, source_ref, ocr_stats.get("raw_ocr", ""),
+                        ocr_stats, last_refreshed_at, failed=True,
+                    )
+                raise
+            if archive:
+                extraction_ref = await _preserve_pdf_extraction(
+                    archive, source_ref, content, ocr_stats, last_refreshed_at,
+                )
         if not content:
             logger.warning(
                 "Skipping scheme PDF due to empty extracted content source=%s title=%s url=%s",
@@ -2231,7 +2393,7 @@ async def _build_pdf_record(
             content_filter_status,
             content_filter_reason,
         )
-        return {
+        record = {
             "union_name": source.union_name,
             "source_url": source.source_url,
             "scheme_title": scheme_title,
@@ -2250,6 +2412,11 @@ async def _build_pdf_record(
             "source_name": source.source_name,
             "last_refreshed_at": last_refreshed_at,
         }
+        return await _snapshot_scheme_record(archive, record, source_ref, extraction_ref)
+    except SchemeEvidenceError as exc:
+        # If preservation was requested, do not publish a partial batch while
+        # claiming an audit trail that was never written.
+        raise SchemeDependencyError("Scheme evidence archive failed; refresh aborted") from exc
     except SchemeDependencyError:
         raise
     except SchemeFetchError as exc:
@@ -2395,24 +2562,36 @@ async def _ingest_sabar_source(
 async def _ingest_sarhad_source(source: SchemeSource, client: httpx.AsyncClient) -> list[dict[str, Any]]:
     logger.info("Starting Sarhad scheme ingestion source=%s url=%s", source.cache_key, source.source_url)
     html = await fetch_html(client, source.source_url)
+    archive = _scheme_evidence_archive()
+    source_bytes = html.encode("utf-8")
+    source_ref = await asyncio.to_thread(archive.put, "html", source_bytes) if archive else None
     sections = parse_sarhad_scheme_sections(html)
     if not sections:
         logger.warning("No Sarhad scheme sections parsed source=%s", source.cache_key)
         raise SchemeParseError("no Sarhad scheme sections parsed")
     last_refreshed_at = _utcnow_iso()
-    records = [
-        {
+    records = []
+    for section in sections:
+        record = {
             "union_name": source.union_name,
             "source_url": source.source_url,
             "scheme_title": section["scheme_title"],
             "scheme_url": f"{source.source_url}#{_slugify_fragment(section['scheme_title'])}" if _slugify_fragment(section["scheme_title"]) else source.source_url,
             "content": section["content"],
             "content_type": "html",
+            "content_hash": hashlib.sha256(source_bytes).hexdigest(),
             "source_name": source.source_name,
             "last_refreshed_at": last_refreshed_at,
         }
-        for section in sections
-    ]
+        extraction_ref = None
+        if archive:
+            extraction_ref = await asyncio.to_thread(archive.put_json, "extraction", {
+                "schema_version": 1, "source": source_ref,
+                "html_parser_version": 1, "extracted_at": last_refreshed_at,
+                "heading": section["scheme_title"], "raw_text": section["content"],
+                "source_encoding": "utf-8 snapshot of fetched HTML text",
+            })
+        records.append(await _snapshot_scheme_record(archive, record, source_ref, extraction_ref))
     logger.info("Completed Sarhad scheme ingestion source=%s record_count=%s", source.cache_key, len(records))
     return records
 
