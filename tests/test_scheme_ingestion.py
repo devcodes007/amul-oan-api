@@ -17,7 +17,12 @@ def _stub_empty_prior_pdf_cache(monkeypatch):
 
 def _mark_complete_ocr(ocr_stats: dict[str, int] | None, total_pages: int = 1) -> None:
     if ocr_stats is not None:
-        ocr_stats.update(total_pages=total_pages, failed_pages=0)
+        ocr_stats.update(
+            total_pages=total_pages,
+            failed_pages=0,
+            original_pages=total_pages,
+            unrendered_pages=0,
+        )
 
 
 def _passthrough_content_filter(monkeypatch):
@@ -107,6 +112,84 @@ def test_render_pdf_to_base64_images_respects_max_pages(monkeypatch):
         base64.b64encode(b"page2").decode("ascii"),
     ]
     assert fake_doc.closed is True
+
+
+@pytest.mark.parametrize("page_count,cap", [(68, 0), (119, 0), (68, 30)])
+def test_long_pdf_page_coverage_is_independent_of_render_cap(monkeypatch, page_count, cap):
+    """Exercise the real renderer and record builder across multiple OCR batches."""
+    payloads = [f"source page {i + 1}".encode() for i in range(page_count)]
+    documents = []
+
+    def open_pdf(**_kwargs):
+        doc = _FakeDoc(payloads)
+        documents.append(doc)
+        return doc
+
+    monkeypatch.setattr(si, "_get_pymupdf_module", lambda: SimpleNamespace(
+        open=open_pdf, Matrix=lambda x, y: (x, y),
+    ))
+    monkeypatch.setattr(si, "SCHEME_PDF_MAX_RENDER_PAGES", cap)
+    monkeypatch.setattr(si.settings, "scheme_ocr_endpoint_url", "http://ocr.test")
+    monkeypatch.setattr(si.settings, "scheme_ocr_concurrency", 4)
+    batches = []
+
+    async def ocr(_client, _endpoint, images, *, concurrency):
+        batches.append(len(images))
+        return [{"markdown": base64.b64decode(img).decode(), "error": False} for img in images]
+
+    async def fetch(_client, _url):
+        return b"source pdf"
+
+    monkeypatch.setattr(si, "_ocr_pages_concurrent", ocr)
+    monkeypatch.setattr(si, "fetch_bytes", fetch)
+    _passthrough_content_filter(monkeypatch)
+    record = asyncio.run(si._build_pdf_record(
+        SimpleNamespace(), si.BANAS_SOURCE, "Long source", "https://test/source.pdf", "now",
+    ))
+    expected = min(cap, page_count) if cap else page_count
+    assert record is not None
+    assert record["ocr_original_pages"] == page_count
+    assert record["ocr_total_pages"] == expected
+    assert record["ocr_unrendered_pages"] == page_count - expected
+    assert record["ocr_failed_pages"] == 0
+    assert record["ocr_complete"] is (expected == page_count)
+    assert record["content"].split("\n\n") == [p.decode() for p in payloads[:expected]]
+    assert sum(batches) == expected
+    assert max(batches) <= 4
+    assert all(doc.closed for doc in documents)
+
+
+def test_real_pdf_reaches_last_page_and_counts_late_ocr_failure(monkeypatch):
+    import pymupdf
+
+    with pymupdf.open() as doc:
+        for index in range(33):
+            page = doc.new_page(width=72, height=72)
+            page.insert_text((5, 20), str(index + 1), fontsize=8)
+        pdf_bytes = doc.tobytes()
+
+    monkeypatch.setattr(si.settings, "scheme_ocr_endpoint_url", "http://ocr.test")
+    monkeypatch.setattr(si.settings, "scheme_pdf_render_dpi", 72)
+    monkeypatch.setattr(si.settings, "scheme_ocr_concurrency", 4)
+    monkeypatch.setattr(si, "SCHEME_PDF_MAX_RENDER_PAGES", 0)
+    seen = []
+
+    async def ocr(_client, _endpoint, images, *, concurrency):
+        results = []
+        for image in images:
+            assert base64.b64decode(image).startswith(b"\x89PNG")
+            seen.append(image)
+            # Only the final page fails, in the final batch after the old cap.
+            results.append({"markdown": f"page {len(seen)}", "error": len(seen) == 33})
+        return results
+
+    monkeypatch.setattr(si, "_ocr_pages_concurrent", ocr)
+    stats = {}
+    text = asyncio.run(si.extract_text_from_pdf_bytes(SimpleNamespace(), pdf_bytes, ocr_stats=stats))
+    assert len(seen) == 33
+    assert len(set(seen)) == 33
+    assert text.split("\n\n") == [f"page {i}" for i in range(1, 33)]
+    assert stats == {"original_pages": 33, "total_pages": 33, "failed_pages": 1, "unrendered_pages": 0}
 
 
 def test_extract_text_from_pdf_bytes_requires_endpoint(monkeypatch):
@@ -371,6 +454,8 @@ def test_build_banas_record_returns_expected_schema(monkeypatch):
         "content_hash",
         "ocr_complete",
         "ocr_total_pages",
+        "ocr_original_pages",
+        "ocr_unrendered_pages",
         "ocr_failed_pages",
         "content_filter_status",
         "content_filter_reason",
@@ -884,6 +969,8 @@ def test_build_pdf_record_skips_ocr_when_url_and_hash_match(monkeypatch):
                     "content_type": "pdf",
                     "ocr_complete": True,
                     "ocr_total_pages": 2,
+                    "ocr_original_pages": 2,
+                    "ocr_unrendered_pages": 0,
                     "ocr_failed_pages": 0,
                     "content_filter_status": si.CONTENT_FILTER_STATUS_RAW_FALLBACK,
                     "content_filter_reason": "chunk_failure",
@@ -903,7 +990,43 @@ def test_build_pdf_record_skips_ocr_when_url_and_hash_match(monkeypatch):
     assert ocr_calls == []
 
 
-def test_build_pdf_record_marks_legacy_hash_skip_filter_status_unknown(monkeypatch):
+@pytest.mark.parametrize("coverage", [
+    {},  # Legacy completeness flag has no physical page count.
+    {"ocr_original_pages": 68, "ocr_unrendered_pages": 38},
+])
+def test_matching_hash_reprocesses_unproven_or_capped_coverage(monkeypatch, coverage):
+    pdf_bytes = b"unchanged long pdf"
+    scheme_url = "https://test/long.pdf"
+    calls = []
+
+    async def fetch(_client, _url):
+        return pdf_bytes
+
+    async def extract(_client, _pdf, *, ocr_stats=None):
+        calls.append(_pdf)
+        _mark_complete_ocr(ocr_stats, 68)
+        return "All pages including the final rule"
+
+    monkeypatch.setattr(si, "fetch_bytes", fetch)
+    monkeypatch.setattr(si, "extract_text_from_pdf_bytes", extract)
+    _passthrough_content_filter(monkeypatch)
+    record = asyncio.run(si._build_pdf_record(
+        SimpleNamespace(), si.BANAS_SOURCE, "Long PDF", scheme_url, "now",
+        prior_records_by_url={scheme_url: {
+            "content": "Only first 30 pages", "content_hash": si._hash_pdf_bytes(pdf_bytes),
+            "ocr_complete": True, "ocr_total_pages": 30, "ocr_failed_pages": 0,
+            **coverage,
+        }},
+    ))
+    assert calls == [pdf_bytes]
+    assert record["content"] == "All pages including the final rule"
+    assert record["ocr_complete"] is True
+    assert record["ocr_original_pages"] == 68
+    assert record["ocr_total_pages"] == 68
+    assert record["ocr_unrendered_pages"] == 0
+
+
+def test_build_pdf_record_without_filter_provenance_marks_status_unknown(monkeypatch):
     pdf_bytes = b"unchanged-pdf"
     content_hash = si._hash_pdf_bytes(pdf_bytes)
     scheme_url = "https://example.com/scheme.pdf"
@@ -931,6 +1054,8 @@ def test_build_pdf_record_marks_legacy_hash_skip_filter_status_unknown(monkeypat
                     "content_type": "pdf",
                     "ocr_complete": True,
                     "ocr_total_pages": 1,
+                    "ocr_original_pages": 1,
+                    "ocr_unrendered_pages": 0,
                     "ocr_failed_pages": 0,
                 }
             },
@@ -1432,7 +1557,7 @@ def test_extract_text_from_pdf_bytes_partial_failure_under_concurrency(monkeypat
         si.extract_text_from_pdf_bytes(_FakeClient(), b"pdf-bytes", ocr_stats=ocr_stats)
     )
     assert combined == "text-img-a\n\ntext-img-c"
-    assert ocr_stats == {"total_pages": 3, "failed_pages": 1}
+    assert ocr_stats == {"total_pages": 3, "failed_pages": 1, "original_pages": 3, "unrendered_pages": 0}
 
 
 def test_extract_text_from_pdf_bytes_maps_html_page_content(monkeypatch):

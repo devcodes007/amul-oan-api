@@ -1118,7 +1118,14 @@ def parse_sarhad_scheme_sections(html: str) -> list[dict[str, str]]:
     return records
 
 
-def render_pdf_to_base64_images(pdf_bytes: bytes, dpi: int, max_pages: int = SCHEME_PDF_MAX_RENDER_PAGES) -> list[str]:
+def render_pdf_to_base64_images(
+    pdf_bytes: bytes,
+    dpi: int,
+    max_pages: int = SCHEME_PDF_MAX_RENDER_PAGES,
+    *,
+    start_page: int = 0,
+    render_stats: dict[str, int] | None = None,
+) -> list[str]:
     logger.info(
         "Rendering scheme PDF pages to images byte_count=%s dpi=%s max_pages=%s",
         len(pdf_bytes),
@@ -1127,8 +1134,8 @@ def render_pdf_to_base64_images(pdf_bytes: bytes, dpi: int, max_pages: int = SCH
     )
     if dpi <= 0:
         raise SchemeParseError("scheme_pdf_render_dpi must be positive")
-    if max_pages <= 0:
-        raise SchemeParseError("max_pages must be positive")
+    if max_pages < 0 or start_page < 0:
+        raise SchemeParseError("max_pages and start_page must be nonnegative")
 
     try:
         fitz = _get_pymupdf_module()
@@ -1143,19 +1150,15 @@ def render_pdf_to_base64_images(pdf_bytes: bytes, dpi: int, max_pages: int = SCH
     zoom = dpi / 72.0
     matrix = fitz.Matrix(zoom, zoom)
     try:
-        page_limit = min(doc.page_count, max_pages)
-        for index in range(page_limit):
+        if render_stats is not None:
+            render_stats["original_pages"] = doc.page_count
+        page_limit = min(doc.page_count, start_page + max_pages) if max_pages else doc.page_count
+        for index in range(start_page, page_limit):
             page = doc.load_page(index)
             pixmap = page.get_pixmap(matrix=matrix, alpha=False)
             encoded_image = base64.b64encode(pixmap.tobytes("png")).decode("ascii")
             rendered_images.append(encoded_image)
             logger.info("Rendered scheme PDF page image page_index=%s image_bytes=%s", index, len(encoded_image))
-        if doc.page_count > max_pages:
-            logger.warning(
-                "Truncated scheme PDF pages for OCR total_pages=%s max_pages=%s",
-                doc.page_count,
-                max_pages,
-            )
     except Exception as exc:
         logger.exception("Failed while rendering scheme PDF pages")
         raise SchemeParseError("failed while rendering PDF pages") from exc
@@ -1428,6 +1431,50 @@ async def _ocr_pages_concurrent(
     return parsed_pages
 
 
+async def _ocr_pdf_in_batches(
+    client: httpx.AsyncClient,
+    pdf_bytes: bytes,
+    ocr_endpoint: str,
+) -> tuple[int, list[Any]]:
+    """Return the physical page count and ordered OCR results using bounded images."""
+    concurrency = max(1, int(settings.scheme_ocr_concurrency))
+    batch_size = min(concurrency, 8)
+    page_cap = SCHEME_PDF_MAX_RENDER_PAGES
+    render_stats: dict[str, int] = {}
+    parsed_pages: list[Any] = []
+    rendered_pages = 0
+    target_pages = page_cap or batch_size
+    while rendered_pages < target_pages:
+        # Rasterization is CPU-bound; keep it off the event loop.
+        images = await asyncio.to_thread(
+            render_pdf_to_base64_images,
+            pdf_bytes,
+            dpi=settings.scheme_pdf_render_dpi,
+            max_pages=min(batch_size, target_pages - rendered_pages),
+            start_page=rendered_pages,
+            render_stats=render_stats,
+        )
+        if not images:
+            raise SchemeParseError("no pages rendered from PDF")
+        if rendered_pages == 0:
+            original_pages = render_stats.get("original_pages", len(images))
+            target_pages = min(original_pages, page_cap) if page_cap else original_pages
+        batch_results = await _ocr_pages_concurrent(
+            client,
+            ocr_endpoint,
+            images,
+            concurrency=concurrency,
+        )
+        # Preserve missing result slots so a later batch cannot hide a failure.
+        parsed_pages.extend(
+            batch_results[index] if index < len(batch_results) else None
+            for index in range(len(images))
+        )
+        rendered_pages += len(images)
+        del images
+    return original_pages, parsed_pages
+
+
 async def extract_text_from_pdf_bytes(
     client: httpx.AsyncClient,
     pdf_bytes: bytes,
@@ -1439,22 +1486,8 @@ async def extract_text_from_pdf_bytes(
     if not ocr_endpoint:
         raise SchemeDependencyError("SCHEME_OCR_ENDPOINT_URL is not configured")
 
-    # Rasterizing up to SCHEME_PDF_MAX_RENDER_PAGES pages is CPU-bound; run it off
-    # the event loop so it does not stall concurrent request handling during a refresh.
-    images = await asyncio.to_thread(
-        render_pdf_to_base64_images,
-        pdf_bytes,
-        dpi=settings.scheme_pdf_render_dpi,
-        max_pages=SCHEME_PDF_MAX_RENDER_PAGES,
-    )
-    total_pages = len(images)
-    concurrency = max(1, int(settings.scheme_ocr_concurrency))
-    parsed_pages = await _ocr_pages_concurrent(
-        client,
-        ocr_endpoint,
-        images,
-        concurrency=concurrency,
-    )
+    original_pages, parsed_pages = await _ocr_pdf_in_batches(client, pdf_bytes, ocr_endpoint)
+    total_pages = len(parsed_pages)
 
     page_texts: list[str] = []
     failed_pages = 0
@@ -1485,7 +1518,19 @@ async def extract_text_from_pdf_bytes(
     combined_text = "\n\n".join(page_texts)
     failed_ratio = (failed_pages / total_pages) if total_pages else 1.0
     if ocr_stats is not None:
-        ocr_stats.update(total_pages=total_pages, failed_pages=failed_pages)
+        ocr_stats.update(
+            total_pages=total_pages,
+            failed_pages=failed_pages,
+            original_pages=original_pages,
+            unrendered_pages=max(0, original_pages - total_pages),
+        )
+    if total_pages < original_pages:
+        logger.warning(
+            "Scheme PDF extraction incomplete original_pages=%s rendered_pages=%s unrendered_pages=%s",
+            original_pages,
+            total_pages,
+            original_pages - total_pages,
+        )
     if failed_pages == total_pages:
         raise SchemeParseError("scheme OCR failed for all pages")
     if failed_ratio > SCHEME_OCR_MAX_FAILED_PAGE_RATIO:
@@ -1971,7 +2016,17 @@ async def _build_pdf_record(
         if prior is not None:
             prior_hash = prior.get("content_hash")
             prior_content = prior.get("content")
-            prior_ocr_complete = prior.get("ocr_complete") is True
+            # Older records counted only rendered pages. Their completeness flag
+            # cannot establish coverage of the original document.
+            original_count = prior.get("ocr_original_pages")
+            prior_ocr_complete = (
+                prior.get("ocr_complete") is True
+                and type(original_count) is int
+                and original_count > 0
+                and prior.get("ocr_total_pages") == original_count
+                and prior.get("ocr_failed_pages") == 0
+                and prior.get("ocr_unrendered_pages") == 0
+            )
             if (
                 isinstance(prior_hash, str)
                 and prior_hash
@@ -1998,6 +2053,8 @@ async def _build_pdf_record(
                     "ocr_complete": True,
                     "ocr_total_pages": prior.get("ocr_total_pages"),
                     "ocr_failed_pages": 0,
+                    "ocr_original_pages": original_count,
+                    "ocr_unrendered_pages": 0,
                     "content_filter_status": (
                         prior.get("content_filter_status")
                         if isinstance(prior.get("content_filter_status"), str)
@@ -2076,7 +2133,13 @@ async def _build_pdf_record(
 
         ocr_total_pages = max(0, int(ocr_stats.get("total_pages", 0)))
         ocr_failed_pages = max(0, int(ocr_stats.get("failed_pages", ocr_total_pages)))
-        ocr_complete = ocr_total_pages > 0 and ocr_failed_pages == 0
+        ocr_original_pages = max(0, int(ocr_stats.get("original_pages", 0)))
+        ocr_unrendered_pages = max(0, ocr_original_pages - ocr_total_pages)
+        ocr_complete = (
+            ocr_original_pages > 0
+            and ocr_total_pages == ocr_original_pages
+            and ocr_failed_pages == 0
+        )
 
         logger.info(
             "Built PDF scheme record source=%s title=%s content_length=%s content_hash=%s "
@@ -2099,6 +2162,8 @@ async def _build_pdf_record(
             "ocr_complete": ocr_complete,
             "ocr_total_pages": ocr_total_pages,
             "ocr_failed_pages": ocr_failed_pages,
+            "ocr_original_pages": ocr_original_pages,
+            "ocr_unrendered_pages": ocr_unrendered_pages,
             "content_filter_status": content_filter_status,
             "content_filter_reason": content_filter_reason,
             "source_name": source.source_name,
